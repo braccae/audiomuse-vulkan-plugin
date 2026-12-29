@@ -7,17 +7,24 @@ Per AudioMuse-AI docs/PLUGIN.md, ``plugin.json`` stays outside the zip archive.
 from __future__ import annotations
 
 import hashlib
+import json
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
-ARCHIVE_NAME = "vulkan_backend-0.1.0.zip"
+
+
+def get_version() -> str:
+    manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+    return str(manifest["versions"][0]["version"])
 
 
 def build_zip() -> Path:
+    version = get_version()
+    archive_name = f"vulkan_backend-{version}.zip"
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    archive_path = DIST_DIR / ARCHIVE_NAME
+    archive_path = DIST_DIR / archive_name
     package_dir = ROOT / "vulkan_backend"
 
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:

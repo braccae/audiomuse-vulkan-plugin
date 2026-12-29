@@ -11,6 +11,10 @@ class _FakeContext:
     def __init__(self) -> None:
         self.onnx_calls: list[tuple[str, str]] = []
         self.analysis_calls: list[tuple[str, object]] = []
+        self.install_hooks: list[object] = []
+
+    def on_install(self, fn: object) -> None:
+        self.install_hooks.append(fn)
 
     def register_onnx_provider(self, name: str, position: str = "before_cpu") -> None:
         self.onnx_calls.append((name, position))
@@ -20,7 +24,7 @@ class _FakeContext:
 
 
 class TestRegister(unittest.TestCase):
-    def test_register_wires_onnx_and_asr(self) -> None:
+    def test_register_wires_install_hook_onnx_and_asr(self) -> None:
         ctx = _FakeContext()
         env = {
             "AUDIOMUSE_VULKAN_ONNX": "true",
@@ -38,11 +42,12 @@ class TestRegister(unittest.TestCase):
         ):
             vulkan_backend.register(ctx)
 
+        self.assertEqual(len(ctx.install_hooks), 1)
         self.assertEqual(ctx.onnx_calls, [("WebGpuExecutionProvider", "before_cpu")])
         self.assertEqual(len(ctx.analysis_calls), 1)
         self.assertEqual(ctx.analysis_calls[0][0], "asr")
 
-    def test_register_skips_asr_without_model_path(self) -> None:
+    def test_register_uses_managed_default_model_when_env_unset(self) -> None:
         ctx = _FakeContext()
         with (
             mock.patch.dict(os.environ, {"AUDIOMUSE_WHISPER_MODEL_PATH": ""}, clear=False),
@@ -51,8 +56,10 @@ class TestRegister(unittest.TestCase):
         ):
             vulkan_backend.register(ctx)
 
+        self.assertEqual(len(ctx.install_hooks), 1)
         self.assertEqual(ctx.onnx_calls, [])
-        self.assertEqual(ctx.analysis_calls, [])
+        self.assertEqual(len(ctx.analysis_calls), 1)
+        self.assertEqual(ctx.analysis_calls[0][0], "asr")
 
 
 if __name__ == "__main__":

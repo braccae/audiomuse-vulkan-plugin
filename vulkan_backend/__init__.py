@@ -2,6 +2,7 @@
 
 Follows AudioMuse-AI's plugin contract (docs/PLUGIN.md):
 - Import and ``register(ctx)`` stay fast: no database or network calls.
+- Heavy asset downloads run inside ``ctx.on_install(run_install_bootstrap)``.
 - Failures log clearly and never prevent AudioMuse-AI from starting.
 """
 
@@ -11,6 +12,11 @@ import logging
 import os
 from typing import Any
 
+from .bootstrap import (
+    default_model_path,
+    default_whisper_bin,
+    run_install_bootstrap,
+)
 from .onnx_ep import (
     WEBGPU_EP_NAME,
     build_webgpu_session_options,
@@ -37,7 +43,11 @@ def _env_flag(name: str, default: bool = True) -> bool:
 
 
 def register(ctx: Any) -> None:
-    """Register ONNX WebGPU (Vulkan) and whisper.cpp Vulkan ASR providers."""
+    """Register install bootstrap, ONNX WebGPU (Vulkan) EP, and whisper.cpp ASR."""
+    on_install = getattr(ctx, "on_install", None)
+    if callable(on_install):
+        on_install(run_install_bootstrap)
+
     enable_onnx = _env_flag("AUDIOMUSE_VULKAN_ONNX", default=True)
     enable_asr = _env_flag("AUDIOMUSE_VULKAN_WHISPER", default=True)
 
@@ -89,14 +99,8 @@ def _register_asr(ctx: Any) -> None:
         )
         return
 
-    model_path = os.environ.get("AUDIOMUSE_WHISPER_MODEL_PATH", "")
-    binary_path = os.environ.get("AUDIOMUSE_WHISPER_BIN", "whisper-cli")
-
-    if not model_path:
-        logger.info(
-            "AUDIOMUSE_WHISPER_MODEL_PATH is not set; skipping whisper.cpp Vulkan ASR registration."
-        )
-        return
+    model_path = str(default_model_path())
+    binary_path = default_whisper_bin()
 
     def _asr_factory(*args: Any, **kwargs: Any) -> WhisperCppVulkanASR:
         return WhisperCppVulkanASR(
@@ -110,6 +114,10 @@ def _register_asr(ctx: Any) -> None:
 
     try:
         register_analysis("asr", _asr_factory)
-        logger.info("Registered whisper.cpp Vulkan ASR provider (bin=%s).", binary_path)
+        logger.info(
+            "Registered whisper.cpp Vulkan ASR provider (bin=%s, model=%s).",
+            binary_path,
+            model_path,
+        )
     except Exception:
         logger.exception("Failed to register whisper.cpp Vulkan ASR provider.")

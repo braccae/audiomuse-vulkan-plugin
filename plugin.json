@@ -5,7 +5,17 @@
   "license": "AGPL-3.0-or-later",
   "description": "Accelerates AudioMuse-AI ONNX analysis (MusiCNN, DCLAP, neural fingerprint) via ONNX Runtime's WebGPU/Vulkan execution provider and optionally replaces the Whisper lyrics ASR backend with whisper.cpp compiled with Vulkan support.",
   "targets": ["worker"],
+  "requirements": [
+    "onnxruntime>=1.24.4",
+    "onnxruntime-ep-webgpu"
+  ],
   "versions": [
+    {
+      "version": "0.2.0",
+      "minCoreVersion": "3.0.0",
+      "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.2.0/vulkan_backend-0.2.0.zip",
+      "notes": "Auto-installs onnxruntime and onnxruntime-ep-webgpu via plugin.json requirements and downloads the default Whisper GGML model in ctx.on_install()."
+    },
     {
       "version": "0.1.0",
       "minCoreVersion": "3.0.0",
