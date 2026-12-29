@@ -52,9 +52,18 @@ class TestOnnxEp(unittest.TestCase):
         class FakeOpts:
             def __init__(self) -> None:
                 self.policy = None
+                self.config: dict[str, str] = {}
 
             def set_provider_selection_policy(self, policy: object) -> None:
                 self.policy = policy
+
+            def get_session_config_entry(self, key: str) -> str:
+                if key not in self.config:
+                    raise RuntimeError(f"missing {key}")
+                return self.config[key]
+
+            def add_session_config_entry(self, key: str, value: str) -> None:
+                self.config[key] = value
 
         fake_policy = types.SimpleNamespace(PREFER_GPU="PREFER_GPU")
         fake_ort = types.SimpleNamespace(
@@ -64,6 +73,10 @@ class TestOnnxEp(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
             opts = onnx_ep.build_webgpu_session_options(prefer_gpu=True)
             self.assertEqual(opts.policy, "PREFER_GPU")
+            self.assertEqual(
+                opts.config.get("optimization.disable_specified_optimizers"),
+                "GemmTransposeFusion",
+            )
 
     def test_serialized_runner_delegates(self) -> None:
         fake_session = mock.Mock()
@@ -253,6 +266,97 @@ class TestOnnxEp(unittest.TestCase):
             t2.join()
 
             self.assertEqual(max_concurrent, 1)
+            onnx_ep.uninstall_webgpu_session_hook()
+
+    def test_session_hook_disables_gemm_transpose_fusion_and_preserves_existing(self) -> None:
+        created_opts: list[Any] = []
+
+        class FakeSessionOptions:
+            def __init__(self) -> None:
+                self.attached_devices: list[Any] = []
+                self.config: dict[str, str] = {}
+                self.add_calls: list[tuple[str, str]] = []
+
+            def add_provider_for_devices(self, devices: list[Any], opts: dict[str, str]) -> None:
+                self.attached_devices = list(devices)
+
+            def get_session_config_entry(self, key: str) -> str:
+                if key not in self.config:
+                    raise RuntimeError(f"missing {key}")
+                return self.config[key]
+
+            def add_session_config_entry(self, key: str, value: str) -> None:
+                self.add_calls.append((key, value))
+                self.config[key] = value
+
+        class FakeInferenceSession:
+            def __init__(self, path_or_bytes: Any, sess_options: Any = None, **kwargs: Any) -> None:
+                created_opts.append(sess_options)
+
+            def get_providers(self) -> list[str]:
+                return ["WebGpuExecutionProvider", "CPUExecutionProvider"]
+
+            def run(self, output_names: Any, input_feed: Any) -> list[str]:
+                return ["ok"]
+
+        gpu_dev = types.SimpleNamespace(ep_name="WebGpuExecutionProvider", device_id=0)
+        fake_ort = types.SimpleNamespace(
+            InferenceSession=FakeInferenceSession,
+            SessionOptions=FakeSessionOptions,
+            get_available_providers=lambda: ["CPUExecutionProvider"],
+            get_ep_devices=lambda: [gpu_dev],
+        )
+
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+            onnx_ep.install_webgpu_session_hook()
+
+            # 1) Default WebGPU session -> disables GemmTransposeFusion
+            fake_ort.InferenceSession(
+                "/app/model/musicnn_prediction.onnx",
+                providers=["WebGpuExecutionProvider", "CPUExecutionProvider"],
+            )
+            self.assertEqual(
+                created_opts[0].config.get("optimization.disable_specified_optimizers"),
+                "GemmTransposeFusion",
+            )
+
+            # 2) Caller already disabled another optimizer -> appended with ';'
+            custom_opts = FakeSessionOptions()
+            custom_opts.add_session_config_entry(
+                "optimization.disable_specified_optimizers", "ConvAddFusion"
+            )
+            fake_ort.InferenceSession(
+                "/app/model/musicnn_prediction.onnx",
+                sess_options=custom_opts,
+                providers=["WebGpuExecutionProvider", "CPUExecutionProvider"],
+            )
+            self.assertEqual(
+                custom_opts.config.get("optimization.disable_specified_optimizers"),
+                "ConvAddFusion;GemmTransposeFusion",
+            )
+
+            # 3) Caller already disabled GemmTransposeFusion -> no duplicate write
+            already_opts = FakeSessionOptions()
+            already_opts.add_session_config_entry(
+                "optimization.disable_specified_optimizers", "GemmTransposeFusion"
+            )
+            already_opts.add_calls.clear()
+            fake_ort.InferenceSession(
+                "/app/model/musicnn_prediction.onnx",
+                sess_options=already_opts,
+                providers=["WebGpuExecutionProvider", "CPUExecutionProvider"],
+            )
+            self.assertEqual(already_opts.add_calls, [])
+
+            # 4) CPU-only session -> config untouched
+            cpu_opts = FakeSessionOptions()
+            fake_ort.InferenceSession(
+                "/app/model/silero_vad.onnx",
+                sess_options=cpu_opts,
+                providers=["CPUExecutionProvider"],
+            )
+            self.assertEqual(cpu_opts.config, {})
+
             onnx_ep.uninstall_webgpu_session_hook()
 
 

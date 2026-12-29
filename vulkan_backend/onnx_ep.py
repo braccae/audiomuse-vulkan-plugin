@@ -16,6 +16,15 @@ Important runtime caveats on Linux (as of late 2026):
    Vulkan can trigger crashes (microsoft/onnxruntime#32561). WebGPU-backed
    sessions created through the hook automatically serialize ``.run()`` with
    ``SerializedVulkanRunner._global_lock``.
+5. On ORT 1.28 with ``WebGpuExecutionProvider``, the layout transformer wraps
+   2D ``BatchNormalization`` nodes with identity ``Transpose(perm=[0, 1])``
+   nodes (e.g. in AudioMuse-AI's ``musicnn_prediction.onnx``). ORT's
+   ``GemmTransposeFusion`` pass erroneously fuses that identity transpose into
+   a downstream ``Gemm`` by setting ``transA=1``, causing
+   ``INVALID_ARGUMENT: Inner dimensions of A and B must match`` at runtime.
+   WebGPU sessions disable ``GemmTransposeFusion`` via
+   ``optimization.disable_specified_optimizers`` while keeping all other
+   graph optimizations enabled.
 """
 
 from __future__ import annotations
@@ -30,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 WEBGPU_EP_NAME = "WebGpuExecutionProvider"
 CPU_EP_NAME = "CPUExecutionProvider"
+
+_DISABLE_OPTIMIZERS_CONFIG_KEY = "optimization.disable_specified_optimizers"
+_DEFAULT_DISABLED_WEBGPU_OPTIMIZERS: tuple[str, ...] = ("GemmTransposeFusion",)
 
 _REGISTER_LOCK = threading.Lock()
 _REGISTERED = False
@@ -118,6 +130,39 @@ def ensure_webgpu_ep_registered() -> bool:
         return True
 
 
+def _apply_webgpu_session_workarounds(opts: Any) -> None:
+    """Apply ORT SessionOptions workarounds required for WebGPU EP correctness.
+
+    Disables ``GemmTransposeFusion`` via ``optimization.disable_specified_optimizers``
+    (preserving any optimizers already disabled by the caller) to work around an
+    ORT 1.28 bug where layout-inserted identity ``Transpose(perm=[0, 1])`` nodes
+    are fused into ``Gemm`` with ``transA=1`` (breaking ``musicnn_prediction.onnx``).
+    """
+    add_entry = getattr(opts, "add_session_config_entry", None)
+    if not callable(add_entry):
+        return
+
+    existing_raw = ""
+    get_entry = getattr(opts, "get_session_config_entry", None)
+    if callable(get_entry):
+        try:
+            existing_raw = str(get_entry(_DISABLE_OPTIMIZERS_CONFIG_KEY) or "")
+        except Exception:
+            # ORT raises RuntimeError when the config key has not been set yet.
+            existing_raw = ""
+
+    existing = [part.strip() for part in existing_raw.split(";") if part.strip()]
+    merged = list(existing)
+    added = False
+    for optimizer_name in _DEFAULT_DISABLED_WEBGPU_OPTIMIZERS:
+        if optimizer_name not in merged:
+            merged.append(optimizer_name)
+            added = True
+
+    if added:
+        add_entry(_DISABLE_OPTIMIZERS_CONFIG_KEY, ";".join(merged))
+
+
 def build_webgpu_session_options(
     prefer_gpu: bool = True,
     graph_optimization_level: Any | None = None,
@@ -132,6 +177,8 @@ def build_webgpu_session_options(
     opts = ort.SessionOptions()
     if graph_optimization_level is not None:
         opts.graph_optimization_level = graph_optimization_level
+
+    _apply_webgpu_session_workarounds(opts)
 
     if prefer_gpu:
         policy_enum = getattr(ort, "OrtExecutionProviderDevicePolicy", None)
@@ -265,7 +312,21 @@ def _create_webgpu_aware_session(
             webgpu_devs = []
 
     if not webgpu_devs:
-        session = orig_cls(*args, **kwargs)
+        if sess_options is not None:
+            _apply_webgpu_session_workarounds(sess_options)
+            session = orig_cls(*args, **kwargs)
+        elif WEBGPU_EP_NAME in get_available_providers():
+            native_opts = ort.SessionOptions()
+            _apply_webgpu_session_workarounds(native_opts)
+            call_kwargs = dict(rest_kwargs)
+            call_kwargs["sess_options"] = native_opts
+            if providers is not None:
+                call_kwargs["providers"] = providers
+            if provider_options is not None:
+                call_kwargs["provider_options"] = provider_options
+            session = orig_cls(path_or_bytes, **call_kwargs)
+        else:
+            session = orig_cls(*args, **kwargs)
         active = list(session.get_providers()) if callable(getattr(session, "get_providers", None)) else []
         if WEBGPU_EP_NAME in active:
             session = _wrap_session_run(session)
@@ -274,6 +335,7 @@ def _create_webgpu_aware_session(
     # Attach the plugin EP via SessionOptions and omit providers=/provider_options=
     # so ORT does not drop the device-attached plugin EP.
     opts = sess_options if sess_options is not None else ort.SessionOptions()
+    _apply_webgpu_session_workarounds(opts)
     attached = False
     add_for_devices = getattr(opts, "add_provider_for_devices", None)
     if callable(add_for_devices):

@@ -25,7 +25,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.4.1"
 DEFAULT_RELEASE_BASE_URL = (
     f"https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v{PLUGIN_VERSION}"
 )

@@ -62,6 +62,7 @@ docker build \
 
 - **Silent CPU fallback on WebGPU plugin EP:** Passing `providers=["WebGpuExecutionProvider", "CPUExecutionProvider"]` by string name alone can silently fall back to CPU with `onnxruntime-ep-webgpu`. Use `build_webgpu_session_options(prefer_gpu=True)` (`OrtExecutionProviderDevicePolicy.PREFER_GPU`) where sessions are constructed directly.
 - **Concurrent multi-session Vulkan bug:** `microsoft/onnxruntime#32561` tracks a segfault on concurrent `InferenceSession.run()` calls across two sessions on Linux Vulkan. `SerializedVulkanRunner` provides a process-wide mutex wrapper.
+- **ORT 1.28 `GemmTransposeFusion` bug on `musicnn_prediction.onnx`:** On ORT 1.28 with `WebGpuExecutionProvider`, layout transformation inserts identity `Transpose(perm=[0, 1])` nodes around 2D `BatchNormalization`, and `GemmTransposeFusion` erroneously sets `transA=1` on the downstream `Gemm` node (`INVALID_ARGUMENT: Inner dimensions of A and B must match`). The plugin disables `GemmTransposeFusion` via `optimization.disable_specified_optimizers` on WebGPU sessions while preserving all other graph optimizations.
 - **Large libraries (100k+ tracks):** Set `PER_SONG_MODEL_RELOAD=false` on workers with enough RAM, raise PostgreSQL `max_connections` if scaling workers, and consider disabling `neural_fingerprint.onnx` on the initial pass if you want to defer Search-by-Recording indexing.
 
 ## Development & Tests
