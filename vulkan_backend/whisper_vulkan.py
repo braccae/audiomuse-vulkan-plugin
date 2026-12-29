@@ -8,9 +8,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .bootstrap import ensure_whisper_binary, ensure_whisper_model
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +31,34 @@ class WhisperCppVulkanError(RuntimeError):
     """Raised when whisper.cpp invocation fails."""
 
 
+def _auto_download_enabled() -> bool:
+    raw = os.environ.get("AUDIOMUSE_VULKAN_AUTO_DOWNLOAD", "true")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _terminate_process(proc: subprocess.Popen[Any]) -> None:
+    """Ensure a child subprocess is cleanly terminated and reaped."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    except OSError:
+        pass
+
+
 class WhisperCppVulkanASR:
     """Subprocess-backed ASR engine using ``whisper-cli`` compiled with Vulkan.
 
-    AudioMuse-AI's built-in lyrics pipeline relies on PyTorch/TorchAudio, which
-    cannot run on pre-AVX2 CPUs (``-noavx2`` image) or Vulkan GPUs. Delegating
-    transcription to ``whisper.cpp`` built with ``-DGGML_VULKAN=1`` keeps the
-    worker free of PyTorch/CUDA while utilizing Intel/AMD/NVIDIA GPUs via Vulkan.
+    Implements AudioMuse-AI's ``lyrics/_asr_backend.py`` contract:
+    - ``load_whisper_model() -> bool``
+    - ``transcribe(wav, sr=16000, language=None) -> dict``
+    - ``is_loaded() -> bool``
+    - ``unload() -> None``
     """
 
     def __init__(
@@ -54,9 +78,50 @@ class WhisperCppVulkanASR:
         self.threads = max(1, int(threads))
         self.timeout_seconds = max(1, int(timeout_seconds))
         self.no_gpu = no_gpu
+        self._loaded = False
 
-    def build_command(self, wav_path: str, output_prefix: str) -> list[str]:
+    def _binary_exists(self) -> bool:
+        return bool(shutil.which(self.binary_path) or Path(self.binary_path).is_file())
+
+    def _model_exists(self) -> bool:
+        path = Path(self.model_path)
+        return path.is_file() and path.stat().st_size > 0
+
+    def load_whisper_model(self) -> bool:
+        """Verify (or auto-download) ``whisper-cli`` and the GGML model."""
+        if _auto_download_enabled():
+            if not self._binary_exists():
+                downloaded_bin = ensure_whisper_binary()
+                if downloaded_bin is not None:
+                    self.binary_path = str(downloaded_bin)
+            if not self._model_exists():
+                downloaded_model = ensure_whisper_model(model_path=Path(self.model_path))
+                self.model_path = str(downloaded_model)
+
+        self._ensure_available()
+        self._loaded = True
+        return True
+
+    def is_loaded(self) -> bool:
+        """Return True if the model has been loaded and assets are present."""
+        return bool(self._loaded and self._binary_exists() and self._model_exists())
+
+    def unload(self) -> None:
+        """Mark the backend unloaded (no resident GPU weights to free)."""
+        self._loaded = False
+
+    def build_command(
+        self,
+        wav_path: str,
+        output_prefix: str,
+        language: str | None = None,
+    ) -> list[str]:
         """Construct the ``whisper-cli`` command line for a 16 kHz mono WAV."""
+        effective_lang = (
+            language.strip()
+            if isinstance(language, str) and language.strip()
+            else self.language
+        )
         cmd = [
             self.binary_path,
             "-m",
@@ -66,7 +131,7 @@ class WhisperCppVulkanASR:
             "-t",
             str(self.threads),
             "-l",
-            self.language,
+            effective_lang,
             "-oj",
             "-of",
             output_prefix,
@@ -77,10 +142,30 @@ class WhisperCppVulkanASR:
         return cmd
 
     def _ensure_available(self) -> None:
-        if not shutil.which(self.binary_path) and not Path(self.binary_path).is_file():
+        if not self._binary_exists():
             raise WhisperCppVulkanError(f"whisper-cli binary not found: {self.binary_path}")
-        if not Path(self.model_path).is_file():
+        if not self._model_exists():
             raise WhisperCppVulkanError(f"GGML model file not found: {self.model_path}")
+
+    def _run_subprocess(self, cmd: list[str], label: str) -> tuple[int, str, str]:
+        """Run a subprocess via ``Popen`` and kill it on timeout or signal interrupt."""
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=self.timeout_seconds)
+            return proc.returncode, stdout, stderr
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process(proc)
+            raise WhisperCppVulkanError(
+                f"{label} timed out after {self.timeout_seconds}s"
+            ) from exc
+        except BaseException:
+            _terminate_process(proc)
+            raise
 
     def _prepare_wav(self, audio_path: str, tmpdir: str) -> str:
         """Convert arbitrary audio input to 16 kHz mono PCM WAV via ffmpeg."""
@@ -106,18 +191,66 @@ class WhisperCppVulkanASR:
             "pcm_s16le",
             out_wav,
         ]
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout_seconds,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise WhisperCppVulkanError(
-                f"ffmpeg conversion failed (rc={proc.returncode}): {proc.stderr.strip()}"
-            )
+        rc, _stdout, stderr = self._run_subprocess(cmd, label="ffmpeg")
+        if rc != 0:
+            raise WhisperCppVulkanError(f"ffmpeg conversion failed (rc={rc}): {stderr.strip()}")
         return out_wav
+
+    def _write_array_wav(self, wav: Any, sr: int, tmpdir: str) -> tuple[str, float]:
+        """Write a float/int numpy audio array (or sequence) to 16-bit mono PCM WAV.
+
+        Skips ``ffmpeg`` when ``sr == 16000``; resamples via ``ffmpeg`` otherwise.
+        Returns ``(wav_path, duration_seconds)``.
+        """
+        sample_rate = int(sr)
+        if sample_rate <= 0:
+            raise WhisperCppVulkanError(f"Invalid sample rate: {sr}")
+
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            import array as py_array
+
+            samples = [float(x) for x in wav]
+            duration = float(len(samples)) / float(sample_rate) if samples else 0.0
+            pcm_vals = py_array.array(
+                "h",
+                (int(max(-1.0, min(1.0, s)) * 32767.0) for s in samples),
+            )
+            pcm_bytes = pcm_vals.tobytes()
+        else:
+            arr = np.asarray(wav)
+            if arr.ndim == 2:
+                # Handle both (samples, channels) and (channels, samples).
+                axis = 0 if (arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]) else 1
+                arr = arr.mean(axis=axis)
+            elif arr.ndim > 2:
+                arr = arr.reshape(-1)
+
+            duration = float(arr.shape[0]) / float(sample_rate) if arr.shape[0] else 0.0
+
+            if np.issubdtype(arr.dtype, np.floating):
+                clipped = np.clip(arr.astype(np.float32, copy=False), -1.0, 1.0)
+                pcm16 = (clipped * 32767.0).astype("<i2")
+            elif arr.dtype == np.int16:
+                pcm16 = arr.astype("<i2", copy=False)
+            else:
+                clipped = np.clip(arr.astype(np.float32), -1.0, 1.0)
+                pcm16 = (clipped * 32767.0).astype("<i2")
+            pcm_bytes = pcm16.tobytes()
+
+        raw_wav = os.path.join(tmpdir, "input_raw.wav")
+        with wave.open(raw_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm_bytes)
+
+        if sample_rate == 16000:
+            return raw_wav, duration
+
+        resampled_wav = self._prepare_wav(raw_wav, tmpdir)
+        return resampled_wav, duration
 
     @staticmethod
     def parse_json_output(payload: dict[str, Any]) -> TranscriptResult:
@@ -149,32 +282,82 @@ class WhisperCppVulkanASR:
             segments=segments,
         )
 
-    def transcribe(self, audio_path: str) -> TranscriptResult:
-        """Transcribe an audio file using ``whisper-cli`` on Vulkan."""
+    def _run_whisper_on_wav(
+        self,
+        wav_path: str,
+        tmpdir: str,
+        language: str | None = None,
+    ) -> TranscriptResult:
+        output_prefix = os.path.join(tmpdir, "transcript")
+        cmd = self.build_command(
+            wav_path=wav_path,
+            output_prefix=output_prefix,
+            language=language,
+        )
+
+        logger.debug("Running whisper.cpp: %s", " ".join(cmd))
+        rc, stdout, stderr = self._run_subprocess(cmd, label="whisper-cli")
+        if rc != 0:
+            raise WhisperCppVulkanError(f"whisper-cli failed (rc={rc}): {stderr.strip()}")
+
+        json_path = Path(f"{output_prefix}.json")
+        if json_path.is_file():
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            return self.parse_json_output(payload)
+
+        fallback_lang = (
+            language.strip()
+            if isinstance(language, str) and language.strip()
+            else self.language
+        )
+        return TranscriptResult(text=stdout.strip(), language=fallback_lang)
+
+    def transcribe_file(
+        self,
+        audio_path: str | os.PathLike[str],
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """Transcribe an audio file path and return AudioMuse-AI's dict contract."""
         self._ensure_available()
-
         with tempfile.TemporaryDirectory(prefix="audiomuse_whisper_vk_") as tmpdir:
-            wav_path = self._prepare_wav(audio_path, tmpdir)
-            output_prefix = os.path.join(tmpdir, "transcript")
-            cmd = self.build_command(wav_path=wav_path, output_prefix=output_prefix)
+            wav_path = self._prepare_wav(os.fspath(audio_path), tmpdir)
+            res = self._run_whisper_on_wav(wav_path, tmpdir, language=language)
 
-            logger.debug("Running whisper.cpp: %s", " ".join(cmd))
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise WhisperCppVulkanError(
-                    f"whisper-cli failed (rc={proc.returncode}): {proc.stderr.strip()}"
-                )
+        duration = 0.0
+        if res.segments:
+            ends = [s["end"] for s in res.segments if isinstance(s.get("end"), (int, float))]
+            if ends:
+                duration = float(max(ends))
 
-            json_path = Path(f"{output_prefix}.json")
-            if json_path.is_file():
-                payload = json.loads(json_path.read_text(encoding="utf-8"))
-                return self.parse_json_output(payload)
+        return {
+            "text": res.text,
+            "language": res.language,
+            "duration": duration,
+        }
 
-            fallback_text = proc.stdout.strip()
-            return TranscriptResult(text=fallback_text, language=self.language)
+    def transcribe(
+        self,
+        wav: Any,
+        sr: int = 16000,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """Transcribe a 1D/2D numpy audio array (or file path) using ``whisper-cli``.
+
+        Returns ``{"text": str, "language": str, "duration": float}`` as expected
+        by AudioMuse-AI's ``lyrics/lyrics_transcriber.py``. Deliberately omits
+        ``avg_logprob`` so the confidence gate is cleanly skipped when token
+        log-probabilities are not computed.
+        """
+        if isinstance(wav, (str, os.PathLike)):
+            return self.transcribe_file(wav, language=language)
+
+        self._ensure_available()
+        with tempfile.TemporaryDirectory(prefix="audiomuse_whisper_vk_") as tmpdir:
+            wav_path, duration = self._write_array_wav(wav, sr, tmpdir)
+            res = self._run_whisper_on_wav(wav_path, tmpdir, language=language)
+
+        return {
+            "text": res.text,
+            "language": res.language,
+            "duration": duration,
+        }

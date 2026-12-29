@@ -1,7 +1,8 @@
 """AudioMuse-AI plugin for Vulkan acceleration via WebGPU EP and whisper.cpp.
 
 Follows AudioMuse-AI's plugin contract (docs/PLUGIN.md):
-- Import and ``register(ctx)`` stay fast: no database or network calls.
+- Import and ``register(ctx)`` stay fast: no database or network calls, and no
+  eager Vulkan/Dawn device initialization prior to worker ``fork()``.
 - Heavy asset downloads run inside ``ctx.on_install(run_install_bootstrap)``.
 - Failures log clearly and never prevent AudioMuse-AI from starting.
 """
@@ -22,6 +23,8 @@ from .onnx_ep import (
     build_webgpu_session_options,
     ensure_webgpu_ep_registered,
     get_available_providers,
+    install_webgpu_session_hook,
+    is_webgpu_ep_package_available,
 )
 from .whisper_vulkan import WhisperCppVulkanASR
 
@@ -31,6 +34,7 @@ __all__ = [
     "WEBGPU_EP_NAME",
     "WhisperCppVulkanASR",
     "build_webgpu_session_options",
+    "install_webgpu_session_hook",
     "register",
 ]
 
@@ -40,6 +44,14 @@ def _env_flag(name: str, default: bool = True) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_csv(name: str) -> list[str] | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items or None
 
 
 def register(ctx: Any) -> None:
@@ -68,9 +80,11 @@ def _register_onnx(ctx: Any) -> None:
         return
 
     try:
+        # Keep register() fork-safe: register the plugin EP library and install
+        # the InferenceSession hook without calling ort.get_ep_devices() here.
         registered = ensure_webgpu_ep_registered()
         providers = get_available_providers()
-        if WEBGPU_EP_NAME not in providers:
+        if not registered and WEBGPU_EP_NAME not in providers and not is_webgpu_ep_package_available():
             logger.info(
                 "ONNX provider %s not available (registered=%s, available=%s); "
                 "falling back to default providers.",
@@ -80,12 +94,33 @@ def _register_onnx(ctx: Any) -> None:
             )
             return
 
+        install_webgpu_session_hook()
+
         position = os.environ.get("AUDIOMUSE_VULKAN_EP_POSITION", "before_cpu")
         if position not in {"before_cpu", "before_cuda"}:
             position = "before_cpu"
 
-        register_onnx(WEBGPU_EP_NAME, position=position)
-        logger.info("Registered %s at position=%s.", WEBGPU_EP_NAME, position)
+        kwargs: dict[str, Any] = {"position": position}
+        only_models = _env_csv("AUDIOMUSE_VULKAN_ONLY_MODELS")
+        exclude_models = _env_csv("AUDIOMUSE_VULKAN_EXCLUDE_MODELS")
+        if only_models is not None:
+            kwargs["only_models"] = only_models
+        if exclude_models is not None:
+            kwargs["exclude_models"] = exclude_models
+
+        try:
+            register_onnx(WEBGPU_EP_NAME, **kwargs)
+        except TypeError:
+            # Older AudioMuse-AI core versions may not accept model-scoping kwargs.
+            register_onnx(WEBGPU_EP_NAME, position=position)
+
+        logger.info(
+            "Registered %s at position=%s (only_models=%s, exclude_models=%s).",
+            WEBGPU_EP_NAME,
+            position,
+            only_models,
+            exclude_models,
+        )
     except Exception:
         logger.exception("Failed to register %s; continuing with CPU fallback.", WEBGPU_EP_NAME)
 

@@ -32,7 +32,10 @@ def build_zip() -> Path:
             if "__pycache__" in file_path.parts:
                 continue
             rel = file_path.relative_to(package_dir)
-            zf.write(file_path, arcname=str(rel))
+            info = zipfile.ZipInfo(str(rel), date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, file_path.read_bytes())
 
     payload = archive_path.read_bytes()
     md5_digest = hashlib.md5(payload, usedforsecurity=False).hexdigest()

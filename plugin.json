@@ -11,6 +11,13 @@
   ],
   "versions": [
     {
+      "version": "0.4.0",
+      "min_core_version": "3.0.0",
+      "changelog": "Fixes ONNX Runtime WebGPU silent CPU fallback via fork-safe InferenceSession plugin-EP device binding (add_provider_for_devices / PREFER_GPU) with serialized .run() locking and model scoping env vars; implements full AudioMuse-AI ASR backend contract (load_whisper_model, is_loaded, unload, numpy array transcribe() returning dict, 16 kHz stdlib WAV fast path, and Popen signal cleanup).",
+      "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.4.0/vulkan_backend-0.4.0.zip",
+      "checksum": "9e1dc8e708f515da5dbd4af831f35080"
+    },
+    {
       "version": "0.3.0",
       "min_core_version": "3.0.0",
       "changelog": "Ships prebuilt static Vulkan whisper-cli binaries (x86_64, x86_64-noavx2, x86_64-universal fallback, aarch64) built on Ubuntu 22.04 and auto-downloads the matching binary with SHA-256 verification on install.",
