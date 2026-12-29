@@ -3,8 +3,10 @@
 Handles what can safely be fetched inside a non-root worker container:
 - Ensures the plugin data directory exists (``AUDIOMUSE_VULKAN_DATA_DIR``).
 - Downloads the configured GGML Whisper model if missing (atomic write).
-- Optionally downloads a prebuilt ``whisper-cli`` archive/binary when
-  ``AUDIOMUSE_WHISPER_BINARY_URL`` is configured.
+- Downloads the matching prebuilt static Vulkan ``whisper-cli`` binary from
+  the plugin's GitHub Release (selecting ``x86_64``, ``x86_64-noavx2``,
+  ``aarch64``, or falling back to ``x86_64-universal``), verified against
+  ``SHA256SUMS.txt``.
 - Probes for ``libvulkan.so.1`` and logs a clear diagnostic if system Vulkan
   runtime libraries are missing from the container image.
 """
@@ -15,6 +17,7 @@ import ctypes.util
 import hashlib
 import logging
 import os
+import platform
 import shutil
 import stat
 import urllib.request
@@ -22,11 +25,20 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+PLUGIN_VERSION = "0.3.0"
+DEFAULT_RELEASE_BASE_URL = (
+    f"https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v{PLUGIN_VERSION}"
+)
 DEFAULT_WHISPER_MODEL_NAME = "ggml-base.bin"
 DEFAULT_WHISPER_MODEL_URL = (
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
 )
-DEFAULT_USER_AGENT = "audiomuse-vulkan-plugin/0.2.0"
+DEFAULT_USER_AGENT = f"audiomuse-vulkan-plugin/{PLUGIN_VERSION}"
+
+ASSET_X86_64 = "whisper-cli-linux-x86_64"
+ASSET_X86_64_NOAVX2 = "whisper-cli-linux-x86_64-noavx2"
+ASSET_X86_64_UNIVERSAL = "whisper-cli-linux-x86_64-universal"
+ASSET_AARCH64 = "whisper-cli-linux-aarch64"
 
 
 def get_data_dir() -> Path:
@@ -72,6 +84,72 @@ def has_libvulkan() -> bool:
         if Path(candidate).is_file():
             return True
     return False
+
+
+def read_cpu_flags(cpuinfo_path: Path = Path("/proc/cpuinfo")) -> set[str]:
+    """Read Linux CPU feature flags from ``/proc/cpuinfo``."""
+    try:
+        text = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+
+    for line in text.splitlines():
+        if line.lower().startswith("flags"):
+            _, _, rhs = line.partition(":")
+            return set(rhs.strip().lower().split())
+    return set()
+
+
+def select_whisper_asset_candidates(
+    machine: str | None = None,
+    cpu_flags: set[str] | None = None,
+) -> list[str]:
+    """Return ordered ``whisper-cli`` release asset names for this host.
+
+    On x86_64, always appends ``whisper-cli-linux-x86_64-universal`` as the
+    final fallback so older or unusual CPUs still get a working binary.
+    """
+    arch = (machine or platform.machine()).strip().lower()
+    if arch in {"aarch64", "arm64"}:
+        return [ASSET_AARCH64]
+
+    if arch in {"x86_64", "amd64"}:
+        flags = read_cpu_flags() if cpu_flags is None else {f.lower() for f in cpu_flags}
+        if {"avx2", "fma", "f16c"}.issubset(flags):
+            return [ASSET_X86_64, ASSET_X86_64_NOAVX2, ASSET_X86_64_UNIVERSAL]
+        if "sse4_2" in flags:
+            return [ASSET_X86_64_NOAVX2, ASSET_X86_64_UNIVERSAL]
+        return [ASSET_X86_64_UNIVERSAL]
+
+    return [ASSET_X86_64_UNIVERSAL]
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    """Parse standard ``sha256sum`` output into ``{filename: hex_digest}``."""
+    checksums: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest = parts[0].lower()
+        name = parts[-1].lstrip("*")
+        checksums[name] = digest
+    return checksums
+
+
+def fetch_release_checksums(release_base_url: str, timeout: int = 30) -> dict[str, str]:
+    """Fetch and parse ``SHA256SUMS.txt`` from the release base URL."""
+    sums_url = f"{release_base_url.rstrip('/')}/SHA256SUMS.txt"
+    req = urllib.request.Request(sums_url, headers={"User-Agent": DEFAULT_USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return parse_sha256sums(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        logger.debug("Could not fetch %s; continuing without release checksum manifest.", sums_url)
+        return {}
 
 
 def download_file_atomic(
@@ -128,22 +206,48 @@ def ensure_whisper_model(
     return download_file_atomic(url, target, expected_sha256=sha)
 
 
-def ensure_whisper_binary(binary_url: str | None = None) -> Path | None:
-    """Download a prebuilt ``whisper-cli`` binary if configured and missing."""
+def ensure_whisper_binary(
+    binary_url: str | None = None,
+    release_base_url: str | None = None,
+) -> Path | None:
+    """Download a prebuilt static Vulkan ``whisper-cli`` binary if missing."""
     current = default_whisper_bin()
     if shutil.which(current) or Path(current).is_file():
         return Path(shutil.which(current) or current)
 
-    url = binary_url or os.environ.get("AUDIOMUSE_WHISPER_BINARY_URL")
-    if not url:
-        return None
-
     dest = get_data_dir() / "bin" / "whisper-cli"
-    sha = os.environ.get("AUDIOMUSE_WHISPER_BINARY_SHA256")
-    logger.info("Downloading whisper-cli binary from %s -> %s", url, dest)
-    download_file_atomic(url, dest, expected_sha256=sha)
-    dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return dest
+    explicit_url = binary_url or os.environ.get("AUDIOMUSE_WHISPER_BINARY_URL")
+    explicit_sha = os.environ.get("AUDIOMUSE_WHISPER_BINARY_SHA256")
+
+    if explicit_url:
+        logger.info("Downloading whisper-cli binary from %s -> %s", explicit_url, dest)
+        download_file_atomic(explicit_url, dest, expected_sha256=explicit_sha)
+        dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return dest
+
+    base_url = (
+        release_base_url
+        or os.environ.get("AUDIOMUSE_WHISPER_RELEASE_BASE_URL", DEFAULT_RELEASE_BASE_URL)
+    ).rstrip("/")
+    checksums = fetch_release_checksums(base_url)
+    candidates = select_whisper_asset_candidates()
+
+    last_error: Exception | None = None
+    for asset in candidates:
+        url = f"{base_url}/{asset}"
+        sha = explicit_sha or checksums.get(asset)
+        try:
+            logger.info("Downloading %s from %s -> %s", asset, url, dest)
+            download_file_atomic(url, dest, expected_sha256=sha)
+            dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return dest
+        except Exception as exc:
+            last_error = exc
+            logger.warning("Failed to download %s (%s); trying next fallback.", asset, exc)
+
+    if last_error is not None:
+        raise last_error
+    return None
 
 
 def run_install_bootstrap() -> dict[str, str | bool]:

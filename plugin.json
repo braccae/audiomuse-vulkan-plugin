@@ -11,6 +11,12 @@
   ],
   "versions": [
     {
+      "version": "0.3.0",
+      "minCoreVersion": "3.0.0",
+      "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.3.0/vulkan_backend-0.3.0.zip",
+      "notes": "Ships prebuilt static Vulkan whisper-cli binaries (x86_64, x86_64-noavx2, x86_64-universal fallback, aarch64) built on Ubuntu 22.04 and auto-downloads the matching binary with SHA-256 verification on install."
+    },
+    {
       "version": "0.2.0",
       "minCoreVersion": "3.0.0",
       "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.2.0/vulkan_backend-0.2.0.zip",

@@ -1,0 +1,162 @@
+name: Build & Release Vulkan Backend Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.3.0). Leave empty for dry-run artifact build."
+        required: false
+        default: ""
+      whisper_ref:
+        description: "whisper.cpp git ref/tag to compile"
+        required: false
+        default: "master"
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build plugin zip
+        run: python3 scripts/package_plugin.py
+
+      - name: Upload plugin zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-zip
+          path: dist/vulkan_backend-*.zip
+
+  build-whisper-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: whisper-cli-linux-x86_64
+            runner: ubuntu-latest
+            cmake_flags: >-
+              -DGGML_NATIVE=OFF
+              -DGGML_AVX=ON
+              -DGGML_AVX2=ON
+              -DGGML_FMA=ON
+              -DGGML_F16C=ON
+          - asset: whisper-cli-linux-x86_64-noavx2
+            runner: ubuntu-latest
+            cmake_flags: >-
+              -DGGML_NATIVE=OFF
+              -DGGML_AVX=OFF
+              -DGGML_AVX2=OFF
+              -DGGML_FMA=OFF
+              -DGGML_F16C=OFF
+          - asset: whisper-cli-linux-x86_64-universal
+            runner: ubuntu-latest
+            cmake_flags: >-
+              -DGGML_NATIVE=OFF
+              -DGGML_AVX=OFF
+              -DGGML_AVX2=OFF
+              -DGGML_FMA=OFF
+              -DGGML_F16C=OFF
+              -DGGML_SSE42=OFF
+          - asset: whisper-cli-linux-aarch64
+            runner: ubuntu-24.04-arm
+            cmake_flags: >-
+              -DGGML_NATIVE=OFF
+    runs-on: ${{ matrix.runner }}
+    # Build inside Ubuntu 22.04 (glibc 2.35) so binaries run on both AudioMuse-AI's
+    # Ubuntu 24.04 main image and Ubuntu 22.04 -noavx2 image.
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            git \
+            glslc \
+            libvulkan-dev \
+            ninja-build
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Clone whisper.cpp
+        env:
+          WHISPER_REF: ${{ inputs.whisper_ref || 'master' }}
+        run: |
+          set -eux
+          git clone --depth 1 --branch "${WHISPER_REF}" https://github.com/ggml-org/whisper.cpp.git /tmp/whisper.cpp
+
+      - name: Configure and compile static Vulkan whisper-cli (${{ matrix.asset }})
+        run: |
+          set -eux
+          cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_VULKAN=1 \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_SERVER=OFF \
+            ${{ matrix.cmake_flags }}
+          cmake --build /tmp/whisper.cpp/build --target whisper-cli -j"$(nproc)"
+          mkdir -p dist/bin
+          cp /tmp/whisper.cpp/build/bin/whisper-cli "dist/bin/${{ matrix.asset }}"
+          chmod +x "dist/bin/${{ matrix.asset }}"
+          strip "dist/bin/${{ matrix.asset }}" || true
+          ldd "dist/bin/${{ matrix.asset }}" || true
+
+      - name: Upload ${{ matrix.asset }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/bin/${{ matrix.asset }}
+
+  publish-release:
+    needs:
+      - test-and-package
+      - build-whisper-cli
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -eux
+          sha256sum vulkan_backend-*.zip whisper-cli-linux-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eux
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --title "${RELEASE_TAG}" \
+              --generate-notes
+          fi
