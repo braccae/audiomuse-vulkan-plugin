@@ -3,9 +3,9 @@
     {
       "id": "vulkan_backend",
       "name": "Vulkan Backend",
-      "author": "Andrew Scaccetti",
+      "author": "braccae",
       "description": "Runs AudioMuse-AI ONNX analysis via WebGPU/Vulkan (Dawn) and Whisper lyrics ASR via whisper.cpp with Vulkan.",
-      "pluginUrl": "https://raw.githubusercontent.com/<YOUR_GITHUB_USER>/audiomuse-vulkan-plugin/main/plugin.json"
+      "pluginUrl": "https://raw.githubusercontent.com/braccae/audiomuse-vulkan-plugin/main/plugin.json"
     }
   ]
 }

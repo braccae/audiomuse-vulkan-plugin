@@ -1,16 +1,26 @@
 # AudioMuse-AI Vulkan Backend Plugin
 
-An [AudioMuse-AI](https://github.com/NeptuneHub/AudioMuse-AI) worker plugin that enables Vulkan GPU acceleration across Intel, AMD, and NVIDIA hardware for:
+An [AudioMuse-AI](https://github.com/NeptuneHub/AudioMuse-AI) worker plugin (and self-hosted plugin repository) that enables Vulkan GPU acceleration across Intel, AMD, and NVIDIA hardware for:
 
 1. **ONNX audio analysis** (`MusiCNN`, `DCLAP`, `neural_fingerprint.onnx`) via ONNX Runtime's **WebGPU Execution Provider** (Dawn's native Vulkan backend on Linux).
 2. **Whisper lyrics ASR** via **`whisper.cpp`** (`whisper-cli` compiled with `-DGGML_VULKAN=1`), bypassing AudioMuse-AI's PyTorch/TorchAudio lyrics pipeline (which requires AVX2 and does not run on `-noavx2` images).
 
 Clustering remains on CPU (`kmeans` recommended) to keep the plugin small and avoid reimplementing RAPIDS cuML on Vulkan.
 
+## Install from the AudioMuse-AI WebUI
+
+1. Open AudioMuse-AI as an admin and navigate to **Plugins → Repositories**.
+2. Add this repository catalog URL:
+   ```text
+   https://raw.githubusercontent.com/braccae/audiomuse-vulkan-plugin/main/manifest.json
+   ```
+3. Switch to **Plugins → Catalog**, locate **Vulkan Backend**, and click **Install**.
+4. Apply the restart when prompted (only the `worker` container downloads and loads the plugin).
+
 ## Files
 
-- `plugin.json` — AudioMuse-AI plugin metadata (targets `worker` only).
-- `manifest.json` — Sample catalog manifest for local or GitHub-hosted installation.
+- `plugin.json` — AudioMuse-AI plugin metadata (targets `worker` only) pointing to the release zip `sourceUrl`.
+- `manifest.json` — Plugin catalog manifest consumed by AudioMuse-AI's **Plugins → Repositories** tab.
 - `vulkan_backend/__init__.py` — Fast `register(ctx)` entrypoint hooking `register_onnx_provider` and `register_analysis_provider("asr", ...)`.
 - `vulkan_backend/onnx_ep.py` — `onnxruntime-ep-webgpu` registration helper, `PREFER_GPU` `SessionOptions` builder, and `SerializedVulkanRunner`.
 - `vulkan_backend/whisper_vulkan.py` — `whisper-cli` Vulkan subprocess wrapper with `ffmpeg` 16 kHz mono WAV conversion.
