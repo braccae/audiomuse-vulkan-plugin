@@ -47,8 +47,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # x86_64 builds use Ubuntu 22.04 (glibc 2.35) so they run on both
-          # AudioMuse-AI's Ubuntu 24.04 main image and Ubuntu 22.04 -noavx2 image.
+          # x86_64 builds use Ubuntu 22.04 (glibc 2.35) + LunarG Vulkan headers
+          # so they run on both AudioMuse-AI's Ubuntu 24.04 main image and
+          # Ubuntu 22.04 -noavx2 image.
           - asset: whisper-cli-linux-x86_64
             runner: ubuntu-latest
             image: ubuntu:22.04
@@ -81,7 +82,7 @@ jobs:
               -DGGML_F16C=OFF
               -DGGML_SSE42=OFF
           # ARM64 AudioMuse-AI containers use Ubuntu 24.04 (glibc 2.39), which
-          # ships glslc and spirv-headers directly in apt.
+          # ships modern libvulkan-dev, glslc, and spirv-headers directly in apt.
           - asset: whisper-cli-linux-aarch64
             runner: ubuntu-24.04-arm
             image: ubuntu:24.04
@@ -106,18 +107,22 @@ jobs:
             curl \
             git \
             gnupg \
-            libvulkan-dev \
-            ninja-build \
-            spirv-headers
+            ninja-build
           if [ "${USE_LUNARG}" = "true" ]; then
             curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc \
               | gpg --dearmor -o /usr/share/keyrings/lunarg.gpg
             echo "deb [signed-by=/usr/share/keyrings/lunarg.gpg] https://packages.lunarg.com/vulkan/ jammy main" \
               > /etc/apt/sources.list.d/lunarg-vulkan-jammy.list
             apt-get update
-            apt-get install -y --no-install-recommends shaderc
+            apt-get install -y --no-install-recommends \
+              libvulkan-dev \
+              shaderc \
+              spirv-headers
           else
-            apt-get install -y --no-install-recommends glslc
+            apt-get install -y --no-install-recommends \
+              glslc \
+              libvulkan-dev \
+              spirv-headers
           fi
           which glslc
           rm -rf /var/lib/apt/lists/*
