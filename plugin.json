@@ -15,7 +15,7 @@
       "min_core_version": "3.0.0",
       "changelog": "Disables ORT's GemmTransposeFusion optimizer on WebGPU sessions via optimization.disable_specified_optimizers to fix MusiCNN (musicnn_prediction.onnx) INVALID_ARGUMENT shape mismatch on ORT 1.28 while keeping all other graph optimizations and GPU execution active.",
       "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.4.1/vulkan_backend-0.4.1.zip",
-      "checksum": "2e0ac5088f327a87e7285563bf48e9a9"
+      "checksum": "7af2271b3359e18229ccc8699eae9074"
     },
     {
       "version": "0.4.0",
