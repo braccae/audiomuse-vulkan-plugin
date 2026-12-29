@@ -20,12 +20,13 @@ import os
 import platform
 import shutil
 import stat
+import threading
 import urllib.request
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "0.4.1"
+PLUGIN_VERSION = "0.4.2"
 DEFAULT_RELEASE_BASE_URL = (
     f"https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v{PLUGIN_VERSION}"
 )
@@ -40,12 +41,61 @@ ASSET_X86_64_NOAVX2 = "whisper-cli-linux-x86_64-noavx2"
 ASSET_X86_64_UNIVERSAL = "whisper-cli-linux-x86_64-universal"
 ASSET_AARCH64 = "whisper-cli-linux-aarch64"
 
+_BINARY_LOCK = threading.Lock()
+_MODEL_LOCK = threading.Lock()
 
-def get_data_dir() -> Path:
-    """Return the writable directory for plugin-managed binaries and models."""
+
+def _is_writable_dir(path: Path) -> bool:
+    """Return True if ``path`` (or its existing parent) is a writable directory."""
+    try:
+        target = path if path.exists() else path.parent
+        return target.is_dir() and os.access(target, os.W_OK)
+    except OSError:
+        return False
+
+
+def _is_installed_plugin_dir(pkg_dir: Path) -> bool:
+    """Return True when running from an installed AudioMuse-AI plugin directory.
+
+    AudioMuse-AI extracts plugin zips into a persistent worker volume such as
+    ``/app/plugin/installed/vulkan_backend/``. Keeping managed binaries and
+    models under ``<pkg_dir>/data`` prevents re-downloading on container
+    restarts, while source checkouts and ``site-packages`` installs fall back
+    to XDG / home directories.
+    """
+    parts_lower = [part.lower() for part in pkg_dir.parts]
+    if "site-packages" in parts_lower or "dist-packages" in parts_lower:
+        return False
+    if len(parts_lower) >= 3 and parts_lower[-3:-1] == ["plugin", "installed"]:
+        return True
+    parent = pkg_dir.parent
+    if (
+        (parent / ".git").exists()
+        or (parent / "scripts" / "package_plugin.py").is_file()
+        or (parent / "tests").is_dir()
+    ):
+        return False
+    return True
+
+
+def get_data_dir(package_dir: Path | None = None) -> Path:
+    """Return the writable directory for plugin-managed binaries and models.
+
+    Precedence:
+    1. ``AUDIOMUSE_VULKAN_DATA_DIR`` environment override.
+    2. ``<plugin_dir>/data`` when running inside a writable installed plugin
+       directory (e.g. ``/app/plugin/installed/vulkan_backend/data``).
+    3. ``$XDG_DATA_HOME/audiomuse-vulkan-backend`` if ``XDG_DATA_HOME`` is set.
+    4. ``~/.local/share/audiomuse-vulkan-backend``.
+    """
     override = os.environ.get("AUDIOMUSE_VULKAN_DATA_DIR")
     if override:
         return Path(override).expanduser()
+
+    pkg_dir = package_dir or Path(__file__).resolve().parent
+    if _is_installed_plugin_dir(pkg_dir) and _is_writable_dir(pkg_dir / "data"):
+        return pkg_dir / "data"
+
     xdg = os.environ.get("XDG_DATA_HOME")
     if xdg:
         return Path(xdg).expanduser() / "audiomuse-vulkan-backend"
@@ -66,7 +116,7 @@ def default_whisper_bin() -> str:
     if explicit:
         return explicit
     managed = get_data_dir() / "bin" / "whisper-cli"
-    if managed.is_file():
+    if managed.is_file() and managed.stat().st_size > 0:
         return str(managed)
     return "whisper-cli"
 
@@ -157,10 +207,11 @@ def download_file_atomic(
     dest: Path,
     expected_sha256: str | None = None,
     timeout: int = 300,
+    executable: bool = False,
 ) -> Path:
-    """Download ``url`` to ``dest`` via a temporary ``.part`` file."""
+    """Download ``url`` to ``dest`` via a unique temporary ``.part`` file."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest.with_name(f"{dest.name}.part")
+    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part")
 
     req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
     hasher = hashlib.sha256()
@@ -182,12 +233,26 @@ def download_file_atomic(
                     f"SHA-256 mismatch for {url}: expected {expected}, got {actual}"
                 )
 
+        if executable:
+            tmp_path.chmod(tmp_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
         tmp_path.replace(dest)
         return dest
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink()
         raise
+
+
+def _resolve_existing_binary(candidate: str) -> Path | None:
+    """Return a Path if ``candidate`` resolves on PATH or is a non-empty file."""
+    resolved = shutil.which(candidate)
+    if resolved:
+        return Path(resolved)
+    path = Path(candidate)
+    if path.is_file() and path.stat().st_size > 0:
+        return path
+    return None
 
 
 def ensure_whisper_model(
@@ -200,10 +265,14 @@ def ensure_whisper_model(
     if target.is_file() and target.stat().st_size > 0:
         return target
 
-    url = model_url or os.environ.get("AUDIOMUSE_WHISPER_MODEL_URL", DEFAULT_WHISPER_MODEL_URL)
-    sha = expected_sha256 or os.environ.get("AUDIOMUSE_WHISPER_MODEL_SHA256")
-    logger.info("Downloading Whisper GGML model from %s -> %s", url, target)
-    return download_file_atomic(url, target, expected_sha256=sha)
+    with _MODEL_LOCK:
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+
+        url = model_url or os.environ.get("AUDIOMUSE_WHISPER_MODEL_URL", DEFAULT_WHISPER_MODEL_URL)
+        sha = expected_sha256 or os.environ.get("AUDIOMUSE_WHISPER_MODEL_SHA256")
+        logger.info("Downloading Whisper GGML model from %s -> %s", url, target)
+        return download_file_atomic(url, target, expected_sha256=sha)
 
 
 def ensure_whisper_binary(
@@ -211,43 +280,54 @@ def ensure_whisper_binary(
     release_base_url: str | None = None,
 ) -> Path | None:
     """Download a prebuilt static Vulkan ``whisper-cli`` binary if missing."""
-    current = default_whisper_bin()
-    if shutil.which(current) or Path(current).is_file():
-        return Path(shutil.which(current) or current)
+    existing = _resolve_existing_binary(default_whisper_bin())
+    if existing is not None:
+        return existing
 
-    dest = get_data_dir() / "bin" / "whisper-cli"
-    explicit_url = binary_url or os.environ.get("AUDIOMUSE_WHISPER_BINARY_URL")
-    explicit_sha = os.environ.get("AUDIOMUSE_WHISPER_BINARY_SHA256")
+    with _BINARY_LOCK:
+        existing = _resolve_existing_binary(default_whisper_bin())
+        if existing is not None:
+            return existing
 
-    if explicit_url:
-        logger.info("Downloading whisper-cli binary from %s -> %s", explicit_url, dest)
-        download_file_atomic(explicit_url, dest, expected_sha256=explicit_sha)
-        dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        return dest
-
-    base_url = (
-        release_base_url
-        or os.environ.get("AUDIOMUSE_WHISPER_RELEASE_BASE_URL", DEFAULT_RELEASE_BASE_URL)
-    ).rstrip("/")
-    checksums = fetch_release_checksums(base_url)
-    candidates = select_whisper_asset_candidates()
-
-    last_error: Exception | None = None
-    for asset in candidates:
-        url = f"{base_url}/{asset}"
-        sha = explicit_sha or checksums.get(asset)
-        try:
-            logger.info("Downloading %s from %s -> %s", asset, url, dest)
-            download_file_atomic(url, dest, expected_sha256=sha)
-            dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        dest = get_data_dir() / "bin" / "whisper-cli"
+        if dest.is_file() and dest.stat().st_size > 0:
             return dest
-        except Exception as exc:
-            last_error = exc
-            logger.warning("Failed to download %s (%s); trying next fallback.", asset, exc)
 
-    if last_error is not None:
-        raise last_error
-    return None
+        explicit_url = binary_url or os.environ.get("AUDIOMUSE_WHISPER_BINARY_URL")
+        explicit_sha = os.environ.get("AUDIOMUSE_WHISPER_BINARY_SHA256")
+
+        if explicit_url:
+            logger.info("Downloading whisper-cli binary from %s -> %s", explicit_url, dest)
+            download_file_atomic(
+                explicit_url,
+                dest,
+                expected_sha256=explicit_sha,
+                executable=True,
+            )
+            return dest
+
+        base_url = (
+            release_base_url
+            or os.environ.get("AUDIOMUSE_WHISPER_RELEASE_BASE_URL", DEFAULT_RELEASE_BASE_URL)
+        ).rstrip("/")
+        checksums = fetch_release_checksums(base_url)
+        candidates = select_whisper_asset_candidates()
+
+        last_error: Exception | None = None
+        for asset in candidates:
+            url = f"{base_url}/{asset}"
+            sha = explicit_sha or checksums.get(asset)
+            try:
+                logger.info("Downloading %s from %s -> %s", asset, url, dest)
+                download_file_atomic(url, dest, expected_sha256=sha, executable=True)
+                return dest
+            except Exception as exc:
+                last_error = exc
+                logger.warning("Failed to download %s (%s); trying next fallback.", asset, exc)
+
+        if last_error is not None:
+            raise last_error
+        return None
 
 
 def run_install_bootstrap() -> dict[str, str | bool]:

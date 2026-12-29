@@ -8,14 +8,21 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .bootstrap import ensure_whisper_binary, ensure_whisper_model
+from .bootstrap import (
+    default_whisper_bin,
+    ensure_whisper_binary,
+    ensure_whisper_model,
+)
 
 logger = logging.getLogger(__name__)
+
+_ASSET_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -81,23 +88,19 @@ class WhisperCppVulkanASR:
         self._loaded = False
 
     def _binary_exists(self) -> bool:
-        return bool(shutil.which(self.binary_path) or Path(self.binary_path).is_file())
+        if shutil.which(self.binary_path):
+            return True
+        path = Path(self.binary_path)
+        return path.is_file() and path.stat().st_size > 0
 
     def _model_exists(self) -> bool:
+        if not self.model_path:
+            return False
         path = Path(self.model_path)
         return path.is_file() and path.stat().st_size > 0
 
     def load_whisper_model(self) -> bool:
-        """Verify (or auto-download) ``whisper-cli`` and the GGML model."""
-        if _auto_download_enabled():
-            if not self._binary_exists():
-                downloaded_bin = ensure_whisper_binary()
-                if downloaded_bin is not None:
-                    self.binary_path = str(downloaded_bin)
-            if not self._model_exists():
-                downloaded_model = ensure_whisper_model(model_path=Path(self.model_path))
-                self.model_path = str(downloaded_model)
-
+        """Verify (or lazily auto-download) ``whisper-cli`` and the GGML model."""
         self._ensure_available()
         self._loaded = True
         return True
@@ -142,10 +145,57 @@ class WhisperCppVulkanASR:
         return cmd
 
     def _ensure_available(self) -> None:
-        if not self._binary_exists():
-            raise WhisperCppVulkanError(f"whisper-cli binary not found: {self.binary_path}")
-        if not self._model_exists():
-            raise WhisperCppVulkanError(f"GGML model file not found: {self.model_path}")
+        """Ensure ``whisper-cli`` and the GGML model exist on disk.
+
+        Workers that auto-sync the plugin zip into ``/app/plugin/installed``
+        do not execute ``on_install()`` and may invoke ``transcribe()`` before
+        calling ``load_whisper_model()``. This method lazily resolves or
+        downloads missing assets in a thread-safe, idempotent manner and
+        updates ``self.binary_path`` and ``self.model_path`` when resolved to
+        managed paths.
+        """
+        if self._binary_exists() and self._model_exists():
+            return
+
+        with _ASSET_LOCK:
+            if not self._binary_exists():
+                if self.binary_path == "whisper-cli":
+                    managed_bin = default_whisper_bin()
+                    if managed_bin != self.binary_path and (
+                        shutil.which(managed_bin)
+                        or (Path(managed_bin).is_file() and Path(managed_bin).stat().st_size > 0)
+                    ):
+                        self.binary_path = managed_bin
+
+                if not self._binary_exists() and _auto_download_enabled():
+                    try:
+                        downloaded_bin = ensure_whisper_binary()
+                    except Exception as exc:
+                        raise WhisperCppVulkanError(
+                            f"whisper-cli binary not found ({self.binary_path}) "
+                            f"and auto-download failed: {exc}"
+                        ) from exc
+                    if downloaded_bin is not None:
+                        self.binary_path = str(downloaded_bin)
+
+            if not self._binary_exists():
+                raise WhisperCppVulkanError(f"whisper-cli binary not found: {self.binary_path}")
+
+            if not self._model_exists():
+                if _auto_download_enabled():
+                    try:
+                        target_model = Path(self.model_path) if self.model_path else None
+                        downloaded_model = ensure_whisper_model(model_path=target_model)
+                    except Exception as exc:
+                        raise WhisperCppVulkanError(
+                            f"GGML model file not found ({self.model_path}) "
+                            f"and auto-download failed: {exc}"
+                        ) from exc
+                    if downloaded_model is not None:
+                        self.model_path = str(downloaded_model)
+
+            if not self._model_exists():
+                raise WhisperCppVulkanError(f"GGML model file not found: {self.model_path}")
 
     def _run_subprocess(self, cmd: list[str], label: str) -> tuple[int, str, str]:
         """Run a subprocess via ``Popen`` and kill it on timeout or signal interrupt."""

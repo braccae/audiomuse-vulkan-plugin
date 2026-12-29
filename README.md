@@ -34,8 +34,10 @@ Clustering remains on CPU (`kmeans` recommended) to keep the plugin small and av
 | `AUDIOMUSE_VULKAN_ONNX` | `true` | Enable WebGPU/Vulkan ONNX EP registration |
 | `AUDIOMUSE_VULKAN_EP_POSITION` | `before_cpu` | Position passed to `ctx.register_onnx_provider` (`before_cpu` or `before_cuda`) |
 | `AUDIOMUSE_VULKAN_WHISPER` | `true` | Enable `whisper.cpp` Vulkan ASR replacement |
-| `AUDIOMUSE_WHISPER_BIN` | `whisper-cli` | Path to `whisper-cli` binary |
-| `AUDIOMUSE_WHISPER_MODEL_PATH` | *(unset)* | Path to GGML model file (required to enable ASR registration) |
+| `AUDIOMUSE_WHISPER_BIN` | *(auto-downloaded)* | Path to `whisper-cli` binary (defaults to `<data_dir>/bin/whisper-cli`, lazily downloaded if missing) |
+| `AUDIOMUSE_WHISPER_MODEL_PATH` | *(auto-downloaded)* | Path to GGML model file (defaults to `<data_dir>/models/ggml-base.bin`, lazily downloaded if missing) |
+| `AUDIOMUSE_VULKAN_DATA_DIR` | `<plugin_dir>/data` | Override directory for managed `whisper-cli` binary and GGML model (defaults to `<plugin_dir>/data` on persistent plugin volumes) |
+| `AUDIOMUSE_VULKAN_AUTO_DOWNLOAD` | `true` | Auto-download missing `whisper-cli` binary and GGML model on install or first transcription |
 | `AUDIOMUSE_WHISPER_LANGUAGE` | `auto` | Language code passed to `whisper-cli -l` |
 | `AUDIOMUSE_WHISPER_THREADS` | `4` | CPU thread count for audio prep / fallback |
 | `AUDIOMUSE_WHISPER_TIMEOUT` | `600` | Subprocess timeout in seconds |

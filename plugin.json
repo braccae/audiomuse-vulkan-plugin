@@ -11,6 +11,13 @@
   ],
   "versions": [
     {
+      "version": "0.4.2",
+      "min_core_version": "3.0.0",
+      "changelog": "Lazily downloads missing whisper-cli and ggml-base.bin inside WhisperCppVulkanASR._ensure_available() (thread-safe and idempotent, updating binary_path/model_path) so workers that auto-sync the plugin zip without running on_install() self-heal automatically; defaults get_data_dir() to the persistent installed plugin directory (<plugin_dir>/data) so downloaded assets survive container restarts.",
+      "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.4.2/vulkan_backend-0.4.2.zip",
+      "checksum": "d30609d6721c3cd49a7b630309361e25"
+    },
+    {
       "version": "0.4.1",
       "min_core_version": "3.0.0",
       "changelog": "Disables ORT's GemmTransposeFusion optimizer on WebGPU sessions via optimization.disable_specified_optimizers to fix MusiCNN (musicnn_prediction.onnx) INVALID_ARGUMENT shape mismatch on ORT 1.28 while keeping all other graph optimizations and GPU execution active.",

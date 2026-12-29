@@ -4,12 +4,16 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import wave
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import vulkan_backend
+from vulkan_backend import bootstrap
 from vulkan_backend.whisper_vulkan import (
     WhisperCppVulkanASR,
     WhisperCppVulkanError,
@@ -130,14 +134,298 @@ class TestWhisperCppVulkan(unittest.TestCase):
             model_path="/nonexistent/model.bin",
             binary_path="/nonexistent/whisper-cli",
         )
-        with (
-            mock.patch.dict(os.environ, {"AUDIOMUSE_VULKAN_AUTO_DOWNLOAD": "false"}, clear=False),
-            self.assertRaises(WhisperCppVulkanError),
-        ):
-            asr.load_whisper_model()
+        with mock.patch.dict(os.environ, {"AUDIOMUSE_VULKAN_AUTO_DOWNLOAD": "false"}, clear=False):
+            with self.assertRaises(WhisperCppVulkanError):
+                asr.load_whisper_model()
 
-        with self.assertRaises(WhisperCppVulkanError):
-            asr.transcribe("/tmp/audio.mp3")
+            with self.assertRaises(WhisperCppVulkanError):
+                asr.transcribe("/tmp/audio.mp3")
+
+    def test_transcribe_lazily_downloads_on_fresh_volume_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            managed_bin = data_dir / "bin" / "whisper-cli"
+            managed_model = data_dir / "models" / "ggml-base.bin"
+
+            def fake_ensure_bin() -> Path:
+                managed_bin.parent.mkdir(parents=True, exist_ok=True)
+                managed_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                return managed_bin
+
+            def fake_ensure_model(model_path: Path | None = None) -> Path:
+                target = model_path or managed_model
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"ggml-base-stub")
+                return target
+
+            seen_cmds: list[list[str]] = []
+
+            def on_comm(cmd: list[str], _timeout: float | None) -> None:
+                seen_cmds.append(cmd)
+                prefix = cmd[cmd.index("-of") + 1]
+                Path(f"{prefix}.json").write_text(
+                    json.dumps(
+                        {
+                            "result": {"language": "en"},
+                            "transcription": [
+                                {"offsets": {"from": 0, "to": 1000}, "text": "Lazy lyric"}
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            asr = WhisperCppVulkanASR(
+                model_path=str(managed_model),
+                binary_path="whisper-cli",
+                ffmpeg_path="/nonexistent/ffmpeg",
+            )
+            audio_clip = [0.0] * 16000
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "AUDIOMUSE_VULKAN_DATA_DIR": str(data_dir),
+                        "AUDIOMUSE_VULKAN_AUTO_DOWNLOAD": "true",
+                        "AUDIOMUSE_WHISPER_BIN": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch("vulkan_backend.whisper_vulkan.shutil.which", return_value=None),
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.ensure_whisper_binary",
+                    side_effect=fake_ensure_bin,
+                ) as bin_mock,
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.ensure_whisper_model",
+                    side_effect=fake_ensure_model,
+                ) as model_mock,
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.subprocess.Popen",
+                    side_effect=lambda cmd, **kw: _FakePopen(cmd, on_communicate=on_comm),
+                ),
+            ):
+                first = asr.transcribe(audio_clip, 16000)
+                second = asr.transcribe(audio_clip, 16000)
+
+            bin_mock.assert_called_once()
+            model_mock.assert_called_once()
+            self.assertEqual(asr.binary_path, str(managed_bin))
+            self.assertEqual(asr.model_path, str(managed_model))
+            self.assertEqual(first["text"], "Lazy lyric")
+            self.assertEqual(second["text"], "Lazy lyric")
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertEqual(seen_cmds[0][0], str(managed_bin))
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("-m") + 1], str(managed_model))
+
+    def test_transcribe_lazy_download_is_thread_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            managed_bin = data_dir / "bin" / "whisper-cli"
+            managed_model = data_dir / "models" / "ggml-base.bin"
+
+            def slow_ensure_bin() -> Path:
+                time.sleep(0.05)
+                managed_bin.parent.mkdir(parents=True, exist_ok=True)
+                managed_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                return managed_bin
+
+            def slow_ensure_model(model_path: Path | None = None) -> Path:
+                time.sleep(0.05)
+                target = model_path or managed_model
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"ggml-base-stub")
+                return target
+
+            def on_comm(cmd: list[str], _timeout: float | None) -> None:
+                prefix = cmd[cmd.index("-of") + 1]
+                Path(f"{prefix}.json").write_text(
+                    json.dumps(
+                        {
+                            "result": {"language": "en"},
+                            "transcription": [
+                                {"offsets": {"from": 0, "to": 500}, "text": "Threaded"}
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            asr = WhisperCppVulkanASR(
+                model_path=str(managed_model),
+                binary_path="whisper-cli",
+                ffmpeg_path="/nonexistent/ffmpeg",
+            )
+            results: list[dict[str, Any]] = []
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(4)
+
+            def run_once() -> None:
+                try:
+                    barrier.wait()
+                    results.append(asr.transcribe([0.0] * 16000, 16000))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "AUDIOMUSE_VULKAN_DATA_DIR": str(data_dir),
+                        "AUDIOMUSE_VULKAN_AUTO_DOWNLOAD": "true",
+                        "AUDIOMUSE_WHISPER_BIN": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch("vulkan_backend.whisper_vulkan.shutil.which", return_value=None),
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.ensure_whisper_binary",
+                    side_effect=slow_ensure_bin,
+                ) as bin_mock,
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.ensure_whisper_model",
+                    side_effect=slow_ensure_model,
+                ) as model_mock,
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.subprocess.Popen",
+                    side_effect=lambda cmd, **kw: _FakePopen(cmd, on_communicate=on_comm),
+                ),
+            ):
+                threads = [threading.Thread(target=run_once) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 4)
+            bin_mock.assert_called_once()
+            model_mock.assert_called_once()
+
+    def test_transcribe_wraps_lazy_download_error_as_whisper_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            asr = WhisperCppVulkanASR(
+                model_path=str(Path(tmpdir) / "models" / "ggml-base.bin"),
+                binary_path="whisper-cli",
+            )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "AUDIOMUSE_VULKAN_DATA_DIR": tmpdir,
+                        "AUDIOMUSE_VULKAN_AUTO_DOWNLOAD": "true",
+                        "AUDIOMUSE_WHISPER_BIN": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch("vulkan_backend.whisper_vulkan.shutil.which", return_value=None),
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.ensure_whisper_binary",
+                    side_effect=OSError("network unreachable"),
+                ),
+                self.assertRaisesRegex(WhisperCppVulkanError, "auto-download failed"),
+            ):
+                asr.transcribe([0.0] * 16000, 16000)
+
+    def test_fresh_worker_volume_downloads_once_and_persists_across_restart(self) -> None:
+        class _FakeWorkerCtx:
+            def __init__(self) -> None:
+                self.asr_factory: Any = None
+
+            def on_install(self, _fn: Any) -> None:
+                # Workers syncing the zip into /app/plugin/installed do NOT call on_install().
+                pass
+
+            def register_analysis_provider(self, component: str, factory: Any) -> None:
+                if component == "asr":
+                    self.asr_factory = factory
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            installed_pkg = Path(tmpdir) / "app" / "plugin" / "installed" / "vulkan_backend"
+            installed_pkg.mkdir(parents=True)
+            expected_data_dir = installed_pkg / "data"
+            expected_bin = expected_data_dir / "bin" / "whisper-cli"
+            expected_model = expected_data_dir / "models" / "ggml-base.bin"
+
+            def fake_ensure_bin() -> Path:
+                expected_bin.parent.mkdir(parents=True, exist_ok=True)
+                expected_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+                return expected_bin
+
+            def fake_ensure_model(model_path: Path | None = None) -> Path:
+                target = model_path or expected_model
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"ggml-base-stub")
+                return target
+
+            def on_comm(cmd: list[str], _timeout: float | None) -> None:
+                prefix = cmd[cmd.index("-of") + 1]
+                Path(f"{prefix}.json").write_text(
+                    json.dumps(
+                        {
+                            "result": {"language": "en"},
+                            "transcription": [
+                                {"offsets": {"from": 0, "to": 1000}, "text": "Persisted"}
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            env = {
+                "AUDIOMUSE_VULKAN_ONNX": "false",
+                "AUDIOMUSE_VULKAN_WHISPER": "true",
+                "AUDIOMUSE_VULKAN_DATA_DIR": "",
+                "AUDIOMUSE_WHISPER_BIN": "",
+                "AUDIOMUSE_WHISPER_MODEL_PATH": "",
+                "AUDIOMUSE_VULKAN_AUTO_DOWNLOAD": "true",
+            }
+            orig_get_data_dir = bootstrap.get_data_dir
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch(
+                    "vulkan_backend.bootstrap.get_data_dir",
+                    side_effect=lambda: orig_get_data_dir(package_dir=installed_pkg),
+                ),
+                mock.patch("vulkan_backend.whisper_vulkan.shutil.which", return_value=None),
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.ensure_whisper_binary",
+                    side_effect=fake_ensure_bin,
+                ) as bin_mock,
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.ensure_whisper_model",
+                    side_effect=fake_ensure_model,
+                ) as model_mock,
+                mock.patch(
+                    "vulkan_backend.whisper_vulkan.subprocess.Popen",
+                    side_effect=lambda cmd, **kw: _FakePopen(cmd, on_communicate=on_comm),
+                ),
+            ):
+                # Boot 1: fresh worker volume without on_install()
+                ctx1 = _FakeWorkerCtx()
+                vulkan_backend.register(ctx1)
+                asr1 = ctx1.asr_factory()
+                self.assertEqual(asr1.binary_path, "whisper-cli")
+                self.assertEqual(asr1.model_path, str(expected_model))
+                res1 = asr1.transcribe([0.0] * 16000, 16000)
+                self.assertEqual(res1["text"], "Persisted")
+                self.assertEqual(asr1.binary_path, str(expected_bin))
+                bin_mock.assert_called_once()
+                model_mock.assert_called_once()
+
+                # Boot 2: simulated container restart with persisted /app/plugin/installed volume
+                ctx2 = _FakeWorkerCtx()
+                vulkan_backend.register(ctx2)
+                asr2 = ctx2.asr_factory()
+                self.assertEqual(asr2.binary_path, str(expected_bin))
+                self.assertEqual(asr2.model_path, str(expected_model))
+                res2 = asr2.transcribe([0.0] * 16000, 16000)
+                self.assertEqual(res2["text"], "Persisted")
+                # Still only called once total across both worker boots
+                bin_mock.assert_called_once()
+                model_mock.assert_called_once()
 
     def test_transcribe_numpy_16khz_skips_ffmpeg_and_returns_dict(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

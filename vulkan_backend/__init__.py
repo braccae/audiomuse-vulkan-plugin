@@ -134,13 +134,10 @@ def _register_asr(ctx: Any) -> None:
         )
         return
 
-    model_path = str(default_model_path())
-    binary_path = default_whisper_bin()
-
     def _asr_factory(*args: Any, **kwargs: Any) -> WhisperCppVulkanASR:
         return WhisperCppVulkanASR(
-            binary_path=binary_path,
-            model_path=model_path,
+            binary_path=default_whisper_bin(),
+            model_path=str(default_model_path()),
             language=os.environ.get("AUDIOMUSE_WHISPER_LANGUAGE", "auto"),
             threads=int(os.environ.get("AUDIOMUSE_WHISPER_THREADS", "4")),
             timeout_seconds=int(os.environ.get("AUDIOMUSE_WHISPER_TIMEOUT", "600")),
@@ -151,8 +148,8 @@ def _register_asr(ctx: Any) -> None:
         register_analysis("asr", _asr_factory)
         logger.info(
             "Registered whisper.cpp Vulkan ASR provider (bin=%s, model=%s).",
-            binary_path,
-            model_path,
+            default_whisper_bin(),
+            default_model_path(),
         )
     except Exception:
         logger.exception("Failed to register whisper.cpp Vulkan ASR provider.")

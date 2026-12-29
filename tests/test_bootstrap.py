@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import stat
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,7 +39,7 @@ class TestBootstrap(unittest.TestCase):
                     expected_sha256=expected,
                 )
             self.assertEqual(out.read_bytes(), data)
-            self.assertFalse(dest.with_name(f"{dest.name}.part").exists())
+            self.assertEqual(list(dest.parent.glob("*.part")), [])
 
     def test_download_file_atomic_cleans_part_on_checksum_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -54,7 +57,126 @@ class TestBootstrap(unittest.TestCase):
                     expected_sha256="0" * 64,
                 )
             self.assertFalse(dest.exists())
-            self.assertFalse(dest.with_name(f"{dest.name}.part").exists())
+            self.assertEqual(list(dest.parent.glob("*.part")), [])
+
+    def test_get_data_dir_uses_persistent_installed_plugin_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            installed_pkg = Path(tmpdir) / "app" / "plugin" / "installed" / "vulkan_backend"
+            installed_pkg.mkdir(parents=True)
+            env = {
+                "AUDIOMUSE_VULKAN_DATA_DIR": "",
+                "XDG_DATA_HOME": str(Path(tmpdir) / "xdg"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                resolved = bootstrap.get_data_dir(package_dir=installed_pkg)
+            self.assertEqual(resolved, installed_pkg / "data")
+
+    def test_get_data_dir_env_override_takes_precedence_over_installed_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            installed_pkg = Path(tmpdir) / "app" / "plugin" / "installed" / "vulkan_backend"
+            installed_pkg.mkdir(parents=True)
+            override_dir = Path(tmpdir) / "custom-data"
+            env = {"AUDIOMUSE_VULKAN_DATA_DIR": str(override_dir)}
+            with mock.patch.dict(os.environ, env, clear=False):
+                resolved = bootstrap.get_data_dir(package_dir=installed_pkg)
+            self.assertEqual(resolved, override_dir)
+
+    def test_get_data_dir_falls_back_to_xdg_for_source_checkout_and_readonly_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            xdg_dir = Path(tmpdir) / "xdg"
+            env = {
+                "AUDIOMUSE_VULKAN_DATA_DIR": "",
+                "XDG_DATA_HOME": str(xdg_dir),
+            }
+            # 1) Source checkout falls back to XDG_DATA_HOME.
+            with mock.patch.dict(os.environ, env, clear=False):
+                resolved_repo = bootstrap.get_data_dir()
+            self.assertEqual(resolved_repo, xdg_dir / "audiomuse-vulkan-backend")
+
+            # 2) Read-only installed plugin directory falls back to XDG_DATA_HOME.
+            ro_pkg = Path(tmpdir) / "app" / "plugin" / "installed" / "vulkan_backend"
+            ro_pkg.mkdir(parents=True)
+            ro_pkg.chmod(stat.S_IRUSR | stat.S_IXUSR)
+            try:
+                with mock.patch.dict(os.environ, env, clear=False):
+                    resolved_ro = bootstrap.get_data_dir(package_dir=ro_pkg)
+                if os.geteuid() != 0:
+                    self.assertEqual(resolved_ro, xdg_dir / "audiomuse-vulkan-backend")
+            finally:
+                ro_pkg.chmod(stat.S_IRWXU)
+
+    def test_ensure_whisper_binary_and_model_thread_safe_single_download(self) -> None:
+        bin_bytes = b"ELF-vulkan-whisper-cli"
+        bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+        model_bytes = b"GGML-base-model-stub"
+        sums = f"{bin_sha}  {bootstrap.ASSET_X86_64}\n".encode()
+        bin_downloads = 0
+        model_downloads = 0
+        counter_lock = threading.Lock()
+
+        def fake_urlopen(req: object, timeout: int = 30) -> _FakeResponse:
+            nonlocal bin_downloads, model_downloads
+            url = getattr(req, "full_url", str(req))
+            if url.endswith("SHA256SUMS.txt"):
+                return _FakeResponse(sums)
+            if url.endswith(bootstrap.ASSET_X86_64):
+                time.sleep(0.05)
+                with counter_lock:
+                    bin_downloads += 1
+                return _FakeResponse(bin_bytes)
+            if url.endswith("ggml-base.bin"):
+                time.sleep(0.05)
+                with counter_lock:
+                    model_downloads += 1
+                return _FakeResponse(model_bytes)
+            raise OSError(f"unexpected url: {url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {
+                "AUDIOMUSE_VULKAN_DATA_DIR": tmpdir,
+                "AUDIOMUSE_WHISPER_BIN": "",
+                "AUDIOMUSE_WHISPER_MODEL_PATH": "",
+            }
+            bin_results: list[Path | None] = []
+            model_results: list[Path] = []
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(4)
+
+            def worker() -> None:
+                try:
+                    barrier.wait()
+                    bin_results.append(
+                        bootstrap.ensure_whisper_binary(
+                            release_base_url="https://example.com/releases/v0.4.2"
+                        )
+                    )
+                    model_results.append(bootstrap.ensure_whisper_model())
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("vulkan_backend.bootstrap.shutil.which", return_value=None),
+                mock.patch(
+                    "vulkan_backend.bootstrap.select_whisper_asset_candidates",
+                    return_value=[bootstrap.ASSET_X86_64],
+                ),
+                mock.patch("vulkan_backend.bootstrap.urllib.request.urlopen", side_effect=fake_urlopen),
+            ):
+                threads = [threading.Thread(target=worker) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(bin_downloads, 1)
+            self.assertEqual(model_downloads, 1)
+            expected_bin = Path(tmpdir) / "bin" / "whisper-cli"
+            expected_model = Path(tmpdir) / "models" / "ggml-base.bin"
+            self.assertEqual(bin_results, [expected_bin] * 4)
+            self.assertEqual(model_results, [expected_model] * 4)
+            self.assertTrue(os.access(expected_bin, os.X_OK))
 
     def test_select_whisper_asset_candidates(self) -> None:
         self.assertEqual(
