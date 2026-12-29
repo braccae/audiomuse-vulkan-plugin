@@ -34,8 +34,10 @@ def build_zip() -> Path:
             rel = file_path.relative_to(package_dir)
             zf.write(file_path, arcname=str(rel))
 
-    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    print(f"Built {archive_path} (sha256={digest})")
+    payload = archive_path.read_bytes()
+    md5_digest = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    sha256_digest = hashlib.sha256(payload).hexdigest()
+    print(f"Built {archive_path} (md5={md5_digest}, sha256={sha256_digest})")
     return archive_path
 
 

@@ -12,21 +12,24 @@
   "versions": [
     {
       "version": "0.3.0",
-      "minCoreVersion": "3.0.0",
+      "min_core_version": "3.0.0",
+      "changelog": "Ships prebuilt static Vulkan whisper-cli binaries (x86_64, x86_64-noavx2, x86_64-universal fallback, aarch64) built on Ubuntu 22.04 and auto-downloads the matching binary with SHA-256 verification on install.",
       "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.3.0/vulkan_backend-0.3.0.zip",
-      "notes": "Ships prebuilt static Vulkan whisper-cli binaries (x86_64, x86_64-noavx2, x86_64-universal fallback, aarch64) built on Ubuntu 22.04 and auto-downloads the matching binary with SHA-256 verification on install."
+      "checksum": "053e7db807da355c54e1b84fa822d753"
     },
     {
       "version": "0.2.0",
-      "minCoreVersion": "3.0.0",
+      "min_core_version": "3.0.0",
+      "changelog": "Auto-installs onnxruntime and onnxruntime-ep-webgpu via plugin.json requirements and downloads the default Whisper GGML model in ctx.on_install().",
       "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.2.0/vulkan_backend-0.2.0.zip",
-      "notes": "Auto-installs onnxruntime and onnxruntime-ep-webgpu via plugin.json requirements and downloads the default Whisper GGML model in ctx.on_install()."
+      "checksum": "c8295f2dbbd185ad45b3ed8d197b77df"
     },
     {
       "version": "0.1.0",
-      "minCoreVersion": "3.0.0",
+      "min_core_version": "3.0.0",
+      "changelog": "Initial release: ONNX Runtime WebGPU (Vulkan) EP registration helper and whisper.cpp Vulkan ASR provider.",
       "sourceUrl": "https://github.com/braccae/audiomuse-vulkan-plugin/releases/download/v0.1.0/vulkan_backend-0.1.0.zip",
-      "notes": "Initial release: ONNX Runtime WebGPU (Vulkan) EP registration helper and whisper.cpp Vulkan ASR provider."
+      "checksum": "e35747dfeb9acb6acebb7f91901f85f8"
     }
   ]
 }
