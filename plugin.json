@@ -1,0 +1,15 @@
+{
+  "id": "vulkan_backend",
+  "name": "Vulkan Backend",
+  "author": "Andrew Scaccetti",
+  "license": "AGPL-3.0-or-later",
+  "description": "Accelerates AudioMuse-AI ONNX analysis (MusiCNN, DCLAP, neural fingerprint) via ONNX Runtime's WebGPU/Vulkan execution provider and optionally replaces the Whisper lyrics ASR backend with whisper.cpp compiled with Vulkan support.",
+  "targets": ["worker"],
+  "versions": [
+    {
+      "version": "0.1.0",
+      "minCoreVersion": "3.0.0",
+      "notes": "Initial skeleton: ONNX Runtime WebGPU (Vulkan) EP registration helper and whisper.cpp Vulkan ASR provider."
+    }
+  ]
+}

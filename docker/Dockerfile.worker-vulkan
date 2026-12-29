@@ -1,0 +1,46 @@
+# Reference AudioMuse-AI worker image layered with Vulkan support:
+# - ONNX Runtime WebGPU plugin EP (runs natively on Linux Vulkan via Dawn)
+# - whisper.cpp built with -DGGML_VULKAN=1 for Whisper lyrics transcription
+#
+# Use the -noavx2 base tag on older pre-AVX2 CPUs (e.g. older Xeon).
+ARG AUDIOMUSE_BASE_IMAGE=ghcr.io/neptunehub/audiomuse-ai:latest
+FROM debian:bookworm-slim AS whisper-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        git \
+        libvulkan-dev \
+        glslc \
+        ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /src/whisper.cpp \
+    && cmake -S /src/whisper.cpp -B /src/whisper.cpp/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_VULKAN=1 \
+        -DWHISPER_BUILD_TESTS=OFF \
+        -DWHISPER_BUILD_SERVER=OFF \
+    && cmake --build /src/whisper.cpp/build --target whisper-cli -j"$(nproc)" \
+    && cp /src/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli
+
+FROM ${AUDIOMUSE_BASE_IMAGE}
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libvulkan1 \
+        mesa-vulkan-drivers \
+        vulkan-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=whisper-builder /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
+
+# Install WebGPU (Vulkan) plugin EP alongside core ONNX Runtime >= 1.24.4.
+RUN pip install --no-cache-dir "onnxruntime>=1.24.4" "onnxruntime-ep-webgpu"
+
+ENV AUDIOMUSE_VULKAN_ONNX=true \
+    AUDIOMUSE_VULKAN_WHISPER=true \
+    AUDIOMUSE_WHISPER_BIN=/usr/local/bin/whisper-cli \
+    AUDIOMUSE_WHISPER_MODEL_PATH=/models/ggml-base.bin
